@@ -4,9 +4,12 @@
 """Native vLLM rollout using verl's HTTP server and generation lifecycle."""
 
 import asyncio
+import inspect
 import logging
 import os
+import shlex
 import time
+from pathlib import Path
 
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
@@ -116,7 +119,42 @@ def serving_environment():
     return environment
 
 
+def serving_runtime_env(environment):
+    """Launch GA vLLM with its own Transformers version, only on rollout servers."""
+    runtime = {"env_vars": environment}
+    python = os.environ.get("VERL_NEURON_ROLLOUT_PYTHON")
+    if python:
+        path = Path(python)
+        if not path.is_absolute() or not os.access(path, os.X_OK):
+            raise ValueError(f"VERL_NEURON_ROLLOUT_PYTHON must be an absolute executable path: {python}")
+        prefix = path.parent.parent
+        runtime["py_executable"] = shlex.quote(python)
+        runtime["env_vars"] = {
+            **environment,
+            "VIRTUAL_ENV": str(prefix),
+            "PATH": os.pathsep.join([str(path.parent), os.environ["PATH"]]),
+            "LD_LIBRARY_PATH": os.pathsep.join([str(prefix / "lib"), environment.get("LD_LIBRARY_PATH", "")]),
+        }
+    return runtime
+
+
 class NeuronVLLMHttpServer(vLLMHttpServer):
+    async def run_server(self, args):
+        await super().run_server(args)
+        # verl 0.9.1 closes its admission gate, then calls this engine with
+        # the old boolean spelling. Keep that gate and all cache/drain logic.
+        pause = self.engine.pause_generation
+        params = inspect.signature(pause).parameters
+        if "mode" in params and "wait_for_inflight_requests" not in params:
+            async def pause_compat(*, wait_for_inflight_requests=None, mode=None, clear_cache=True):
+                if wait_for_inflight_requests is not None:
+                    if mode is not None:
+                        raise TypeError("Pass either mode or wait_for_inflight_requests")
+                    mode = "wait" if wait_for_inflight_requests else "abort"
+                return await pause(mode="abort" if mode is None else mode, clear_cache=clear_cache)
+
+            self.engine.pause_generation = pause_compat
+
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         # verl 0.9.1 awaits this RPC but drops the TP workers' acknowledgements.
         return await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)
@@ -350,7 +388,7 @@ class NeuronVLLMReplica(vLLMReplica):
                 ray.remote(NeuronVLLMHttpServer)
                 .options(
                     num_cpus=1,
-                    runtime_env={"env_vars": environment},
+                    runtime_env=serving_runtime_env(environment),
                     scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=nodes.pop(), soft=False),
                     name=f"neuron_vllm_server_{self.replica_rank}{self.name_suffix}",
                     max_concurrency=self.config.get("ray_actor_max_concurrency", 1024),

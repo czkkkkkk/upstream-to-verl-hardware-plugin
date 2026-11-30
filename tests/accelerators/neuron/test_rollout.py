@@ -376,3 +376,36 @@ def test_full_vocab_requests_must_be_unfiltered(neuron_vllm, params, match):
     else:
         with pytest.raises(ValueError, match=match):
             instance._preprocess_sampling_params(params)
+
+
+def test_rollout_selects_its_interpreter_only_for_the_server(neuron_vllm, monkeypatch, tmp_path):
+    python = tmp_path / "rollout" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch(mode=0o755)
+    env = {"LD_LIBRARY_PATH": "/efa", "KEEP": "yes"}
+    monkeypatch.delenv("VERL_NEURON_ROLLOUT_PYTHON", raising=False)
+    assert neuron_vllm.serving_runtime_env(env) == {"env_vars": env}
+    monkeypatch.setenv("VERL_NEURON_ROLLOUT_PYTHON", str(python))
+    runtime = neuron_vllm.serving_runtime_env(env)
+    assert runtime["py_executable"] == str(python)
+    assert runtime["env_vars"]["VIRTUAL_ENV"] == str(python.parent.parent)
+    assert runtime["env_vars"]["PATH"].split(os.pathsep)[0] == str(python.parent)
+    assert runtime["env_vars"]["LD_LIBRARY_PATH"].split(os.pathsep) == [str(python.parent.parent / "lib"), "/efa"]
+    assert env == {"LD_LIBRARY_PATH": "/efa", "KEEP": "yes"}
+
+
+def test_verl_pause_maps_to_vllm_scheduler_mode(neuron_vllm, monkeypatch):
+    class Engine:
+        async def pause_generation(self, *, mode="abort", clear_cache=True):
+            return mode, clear_cache
+
+    monkeypatch.setattr(_FakeHttpServer, "run_server", AsyncMock(), raising=False)
+    server = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    server.engine = Engine()
+    asyncio.run(server.run_server(None))
+    pause = server.engine.pause_generation
+    assert asyncio.run(pause(wait_for_inflight_requests=False)) == ("abort", True)
+    assert asyncio.run(pause(wait_for_inflight_requests=True, clear_cache=False)) == ("wait", False)
+    assert asyncio.run(pause(mode="keep")) == ("keep", True)
+    with pytest.raises(TypeError):
+        asyncio.run(pause(mode="keep", wait_for_inflight_requests=True))
