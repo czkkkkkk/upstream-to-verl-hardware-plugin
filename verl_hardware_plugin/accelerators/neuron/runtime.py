@@ -66,6 +66,25 @@ def public_runtime_env():
     }
 
 
+def serving_runtime_env(environment):
+    """Launch GA vLLM with its own Transformers version, only on rollout servers."""
+    runtime = {"env_vars": environment}
+    python = os.environ.get("VERL_NEURON_ROLLOUT_PYTHON")
+    if python:
+        path = Path(python)
+        if not path.is_absolute() or not os.access(path, os.X_OK):
+            raise ValueError(f"VERL_NEURON_ROLLOUT_PYTHON must be an absolute executable path: {python}")
+        prefix = path.parent.parent
+        runtime["py_executable"] = shlex.quote(python)
+        runtime["env_vars"] = {
+            **environment,
+            "VIRTUAL_ENV": str(prefix),
+            "PATH": os.pathsep.join([str(path.parent), os.environ["PATH"]]),
+            "LD_LIBRARY_PATH": os.pathsep.join([str(prefix / "lib"), environment.get("LD_LIBRARY_PATH", "")]),
+        }
+    return runtime
+
+
 class CoreLease:
     """Reserve Ray resources without importing a serving or training runtime."""
 

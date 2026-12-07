@@ -5,6 +5,7 @@
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -13,50 +14,77 @@ from pathlib import Path
 import pytest
 
 
+def probe_process(role, core):
+    from verl_hardware_plugin.accelerators.neuron.runtime import public_runtime_env, serving_runtime_env
+
+    shared = public_runtime_env()
+    environment = {
+        **os.environ,
+        **shared.get("env_vars", {}),
+        "VERL_PLATFORM": "aws",
+        "VERL_NEURON_PROCESS_ROLE": "rollout" if role == "receiver" else "trainer",
+        "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+        "VLLM_PLUGINS": "",
+        "VLLM_NEURON_BACKEND": "neuron_native",
+        "NEURON_RT_VISIBLE_CORES": core,
+        "NEURON_LOGICAL_NC_CONFIG": "2",
+        "NEURON_RT_MAP_HBM": "1",
+        "NEURON_RT_ENABLE_P2P": "0",
+        "FI_EFA_ENABLE_SHM_TRANSFER": "0",
+    }
+    environment.pop("FI_EFA_IFACE", None)
+    environment["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(Path(__file__).resolve().parents[3]), environment.get("PYTHONPATH")))
+    )
+    if not shared:
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+            filter(None, (str(Path(sys.prefix) / "lib"), environment.get("LD_LIBRARY_PATH")))
+        )
+    runtime = serving_runtime_env(environment) if role == "receiver" else {"env_vars": environment}
+    executable = runtime.get("py_executable") or shared.get("py_executable") or shlex.quote(sys.executable)
+    return shlex.split(executable), runtime["env_vars"]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_probe_selects_role_interpreter_and_libraries(tmp_path, monkeypatch, split):
+    trainer = tmp_path / "trainer env" / "bin" / "python"
+    rollout = tmp_path / "rollout env" / "bin" / "python"
+    for python in (trainer, rollout):
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+    monkeypatch.setenv("VERL_NEURON_PYTHON", str(trainer))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/efa")
+    monkeypatch.delenv("VERL_NEURON_ROLLOUT_PYTHON", raising=False)
+    if split:
+        monkeypatch.setenv("VERL_NEURON_ROLLOUT_PYTHON", str(rollout))
+    for role, expected in (("sender", trainer), ("receiver", rollout if split else trainer)):
+        command, environment = probe_process(role, "8")
+        code = "import os, sys; print(sys.executable); print(os.environ['LD_LIBRARY_PATH'])"
+        python, libraries = subprocess.check_output([*command, "-c", code], env=environment, text=True).splitlines()
+        assert python == str(expected)
+        assert libraries.split(os.pathsep)[0] == str(expected.parent.parent / "lib")
+        assert "/efa" in libraries.split(os.pathsep)
+
+
 @pytest.mark.skipif(os.environ.get("RUN_NEURON_NIXL_TESTS") != "1", reason="Requires two idle Trainium cores and EFA")
 def test_native_to_lite_nixl_without_engine_dependency(tmp_path):
     cores = [os.environ.get("TRAINER_CORE", "4"), os.environ.get("ROLLOUT_CORE", "8")]
     assert cores[0] != cores[1], "Trainer and receiver require separate cores"
     devices = json.loads(subprocess.check_output(["/opt/aws/neuron/bin/neuron-ls", "--json-output"]))
-    assert not any(device.get("neuron_processes") for device in devices), "Run this hardware gate on an idle host"
+    for core in cores:
+        device = next(device for device in devices if int(core) in device["neuroncore_ids"])
+        assert not device["neuron_processes"], f"Core {core} requires an idle Neuron device"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     children = []
     try:
         for role, core in zip(("sender", "receiver"), cores, strict=True):
-            environment = {
-                **os.environ,
-                "VERL_PLATFORM": "aws",
-                "VERL_NEURON_PROCESS_ROLE": "rollout" if role == "receiver" else "trainer",
-                "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
-                "VLLM_PLUGINS": "",
-                "VLLM_NEURON_BACKEND": "neuron_native",
-                "NEURON_RT_VISIBLE_CORES": core,
-                "NEURON_LOGICAL_NC_CONFIG": "2",
-                "NEURON_RT_MAP_HBM": "1",
-                "NEURON_RT_ENABLE_P2P": "0",
-                "FI_EFA_ENABLE_SHM_TRANSFER": "0",
-            }
-            environment.pop("FI_EFA_IFACE", None)
-            # Child scripts must exercise this checkout, even with an editable install elsewhere.
-            environment["PYTHONPATH"] = os.pathsep.join(
-                filter(None, (str(Path(__file__).resolve().parents[3]), environment.get("PYTHONPATH")))
-            )
+            command, environment = probe_process(role, core)
             log_path = tmp_path / f"{role}.log"
             with log_path.open("w") as output:
-                executable = os.environ.get("VERL_NEURON_PYTHON", sys.executable)
-                environment["LD_LIBRARY_PATH"] = os.pathsep.join(
-                    filter(None, (str(Path(executable).parent.parent / "lib"), environment.get("LD_LIBRARY_PATH")))
-                )
                 child = subprocess.Popen(
-                    [
-                        executable,
-                        str(Path(__file__).resolve()),
-                        role,
-                        str(port),
-                        core,
-                    ],
+                    [*command, str(Path(__file__).resolve()), role, str(port), core],
                     env=environment,
                     stdout=output,
                     stderr=subprocess.STDOUT,
@@ -78,8 +106,10 @@ def test_native_to_lite_nixl_without_engine_dependency(tmp_path):
 
 def run_probe(role, port, core):
     from importlib import import_module
+    from importlib.metadata import version
     from importlib.util import find_spec
 
+    print(f"{role}: {sys.executable}, vLLM {version('vllm')}, vLLM-Neuron {version('vllm-neuron')}", flush=True)
     assert find_spec("neuron_rl_core") is None, "Run acceptance with the forbidden dependency uninstalled"
     import_module("libtorch_neuronx_lite" if role == "receiver" else "torch_neuronx")
     import torch
