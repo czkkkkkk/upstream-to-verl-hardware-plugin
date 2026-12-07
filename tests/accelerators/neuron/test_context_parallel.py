@@ -16,6 +16,7 @@ from torch.distributed.device_mesh import DeviceMesh
 pytest.importorskip("torchtitan.components.lr_scheduler")
 
 from verl.utils import tensordict_utils as tu
+from verl_hardware_plugin.accelerators.neuron.engines.data_parallel import batch_backend
 from verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron import TorchTitanNeuronEngineWithLMHead
 
 
@@ -70,3 +71,33 @@ def _compare_cp(rank, peers, store):
 
 def test_cp_stats_and_parameter_gradients_match_full_sequence(tmp_path):
     torch.multiprocessing.start_processes(_compare_cp, (2, f"file://{tmp_path}/store"), nprocs=2, start_method="fork")
+
+
+def _check_batch_collectives(rank, store):
+    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=4)
+    try:
+        for first in (0, 1):
+            ranks = [first, first + 2]
+            group = dist.new_group(ranks, backend=batch_backend())
+            if rank not in ranks:
+                continue
+            for op, expected in (
+                (dist.ReduceOp.SUM, sum(ranks)),
+                (dist.ReduceOp.AVG, sum(ranks) / 2),
+                (dist.ReduceOp.MAX, max(ranks)),
+                (dist.ReduceOp.MIN, min(ranks)),
+            ):
+                metric = torch.tensor(float(rank))
+                dist.all_reduce(metric, op, group)
+                assert metric.item() == expected
+            gathered = [None, None]
+            dist.all_gather_object(gathered, {"worker": rank}, group)
+            assert gathered == [{"worker": peer} for peer in ranks]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sparse_batch_metadata_collectives(tmp_path):
+    torch.multiprocessing.start_processes(
+        _check_batch_collectives, (f"file://{tmp_path}/store",), nprocs=4, start_method="fork"
+    )

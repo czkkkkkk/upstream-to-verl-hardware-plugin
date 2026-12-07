@@ -194,7 +194,7 @@ def test_data_parallel_groups_exclude_model_peers(monkeypatch, world_size, tp_si
     created = []
 
     def new_group(ranks, backend):
-        assert backend == "cpu:gloo,neuron:neuron"
+        assert backend == ("neuron_batch_gloo" if cp_size > 1 else "cpu:gloo,neuron:neuron")
         created.append(ranks)
         return ranks
 

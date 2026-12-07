@@ -29,6 +29,7 @@ from .batch import host_jagged, padded_inputs
 from .checkpoint import NeuronCheckpointManager
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
+from .data_parallel import batch_backend
 from .seq_buckets import resolve_seq_ladder, seq_width_for
 from .tensor_parallel import token_statistics
 
@@ -230,9 +231,10 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
         if model_parallel_size == 1:
             self._data_parallel_group = torch.distributed.group.WORLD
         else:
+            backend = batch_backend() if self.parallel_dims.cp > 1 else "cpu:gloo,neuron:neuron"
             for model_rank in range(model_parallel_size):
                 ranks = list(range(model_rank, torch.distributed.get_world_size(), model_parallel_size))
-                group = torch.distributed.new_group(ranks, backend="cpu:gloo,neuron:neuron")
+                group = torch.distributed.new_group(ranks, backend=backend)
                 if torch.distributed.get_rank() in ranks:
                     self._data_parallel_group = group
 
