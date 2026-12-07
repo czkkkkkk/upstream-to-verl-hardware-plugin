@@ -123,8 +123,9 @@ def test_text_only_cache_reset_rejects_a_resident_vision_cache():
         NeuronWorkerExtension.reset_encoder_cache(worker)
 
 
-@pytest.mark.parametrize("top_p,candidates", [(None, 256), (0.751, 192)])
+@pytest.mark.parametrize("top_p,candidates", [(None, 256), (0.75, 192)])
 def test_native_logprobs_match_capped_distribution_and_preserve_tied_sample(top_p, candidates):
+    pytest.importorskip("vllm_neuron.functional.sampling")
     logits = torch.zeros(1, 512)
     # Choose an ID absent from CPU top-k to exercise different distributed tie ordering.
     selected = next(token for token in range(512) if token not in logits.topk(256).indices[0])
@@ -215,8 +216,6 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
     def unexpected_triton(*args, **kwargs):
         raise AssertionError("CPU sampling dispatched to Triton")
 
-    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", True)
-    monkeypatch.setattr(topk_topp_sampler, "apply_top_k_top_p_triton", unexpected_triton, raising=False)
     vocab_size = 151936
     padded_rows = 1 << (num_requests - 1).bit_length()
     runner = sampling_runner(
@@ -235,6 +234,10 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
         ),
         _get_grammar_bitmask=lambda scheduler_output: None,
     )
+    # The SDK 2.34 sampler registers Triton warmups at construction. Model
+    # a Triton dispatch at sampling time after constructing the CPU sampler.
+    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", True)
+    monkeypatch.setattr(topk_topp_sampler, "apply_top_k_top_p_triton", unexpected_triton, raising=False)
     device, metadata = runner.device, runner.input_batch.sampling_metadata
     if top_p is not None:
         metadata.top_p = torch.full((num_requests,), top_p, device=device)
@@ -278,6 +281,49 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
         else:
             assert str(restored.device) == device
     torch.testing.assert_close(logits, original_logits)
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_v1_worker_scores_the_selected_output_format(sampling_runner, compact):
+    from vllm_neuron.model.neuron_config import NeuronConfig
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
+    config = NeuronConfig.from_dict(
+        {"enable_structured_outputs": True, "on_device_sampling_config": {"full_vocab_gumbel": compact}}
+    )
+    if not hasattr(config, "return_sampled_token_scores"):
+        pytest.skip("This runner predates the SDK 2.34 score output contract")
+    config.return_sampled_token_scores = compact
+    vocab = 16384
+    runner = sampling_runner(
+        1,
+        False,
+        top_k=None if compact else 2,
+        neuron_config=config,
+        on_device_sampling=True,
+        use_async_scheduling=False,
+        vocab_size=vocab,
+        _lm_head_vocab_shard_size=lambda: vocab,
+        _use_lm_head_sharded_logit_mask=lambda: False,
+        _build_noop_logit_mask=lambda num_logit_rows, device, compiled_graph_input=False: None,
+        _get_grammar_bitmask=lambda scheduler_output: None,
+    )
+    runner._sample = MethodType(NeuronModelRunner._sample, runner)
+    runner._device_sampled_token_logprobs = MethodType(NeuronModelRunner._device_sampled_token_logprobs, runner)
+    token_id = 10061
+    if compact:
+        runner._on_device_logits = torch.tensor([[-4.25, 93.0]])
+    else:
+        runner.input_batch.sampling_metadata.top_p = torch.tensor([0.7])
+        runner._on_device_logits = torch.full((1, vocab), -torch.inf)
+        runner._on_device_logits[0, token_id - 1 : token_id + 1] = torch.tensor([0.6, 0.4]).log()
+    NeuronWorkerExtension.monkey_patch_model(SimpleNamespace(model_runner=runner), vocab)
+    result = runner._sample(torch.tensor([token_id]))
+    assert result.sampled_token_ids == [[token_id]]
+    assert result.logprobs_tensors.logprob_token_ids.tolist() == [[token_id]]
+    expected = torch.tensor(-4.25) if compact else torch.tensor(0.4).log()
+    torch.testing.assert_close(result.logprobs_tensors.logprobs.squeeze(), expected)
+    assert result.logprobs_tensors.selected_token_ranks.item() == (93 if compact else 2)
 
 
 @pytest.mark.parametrize(

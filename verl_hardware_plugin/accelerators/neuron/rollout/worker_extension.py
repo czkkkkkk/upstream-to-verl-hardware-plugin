@@ -49,12 +49,7 @@ def _validate_sampling_metadata(metadata):
 
 
 def _native_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, metadata, max_top_k: int) -> torch.Tensor:
-    """Mirror the pinned native sampler's candidate cap and nucleus filtering.
-
-    Native top-p drops the threshold-crossing token, unlike vLLM's CPU sampler.
-    Native top-k also keeps at most max_top_k candidates even when top_k=-1.
-    Remove this adapter once the native runner returns its own sampled-token scores.
-    """
+    """Score the selected token over the native sampler's capped candidate set."""
     values, indices = logits.topk(min(max_top_k, logits.shape[-1]), dim=-1)
     original_values = values
     if metadata.top_k is not None:
@@ -66,13 +61,12 @@ def _native_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, metadata, ma
         values = values / torch.where(temperature < 1e-5, 1.0, temperature)
     probabilities = (values - values.amax(dim=-1, keepdim=True)).exp()
     probabilities /= probabilities.sum(dim=-1, keepdim=True)
-    # Match the native cumulative sum implementation and strict threshold.
-    cumulative = probabilities @ torch.triu(probabilities.new_ones((values.shape[-1], values.shape[-1])))
-    top_p = 1.0 if metadata.top_p is None else metadata.top_p.to("cpu").unsqueeze(-1)
-    excluded = cumulative > top_p
-    excluded[:, 0] = False
-    probabilities.masked_fill_(excluded, 0)
-    probabilities /= probabilities.sum(dim=-1, keepdim=True)
+    # Use the same filter as the device graph. The threshold-crossing token
+    # is retained by newer releases and dropped by older releases.
+    from vllm_neuron.functional.sampling import _top_p_filter
+
+    top_p = torch.ones_like(probabilities[:, :1]) if metadata.top_p is None else metadata.top_p.to("cpu").unsqueeze(-1)
+    probabilities = _top_p_filter(probabilities, top_p)
 
     # CPU and distributed top-k can choose different IDs at a tied cutoff.
     # Retain the actual device sample in an equally weighted surviving slot.
@@ -307,8 +301,11 @@ class NeuronWorkerExtension:
             runner._verl_sampling_mask = mask
             return mask
 
-        # vLLM-Neuron's full_vocab_gumbel sampler scores each sampled token on device, also when speculating.
-        device_logprobs = bool(getattr(runner, "_device_sampled_logprobs", False))
+        # SDK 2.34 puts V1's selected output format on the model config.
+        # Older runners expose it on the runner itself.
+        device_logprobs = getattr(
+            runner.neuron_config, "return_sampled_token_scores", getattr(runner, "_device_sampled_logprobs", False)
+        )
 
         def sample(model_output_tensor, spec_decode_metadata=None):
             metadata = runner.input_batch.sampling_metadata
