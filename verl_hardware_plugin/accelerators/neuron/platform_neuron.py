@@ -6,6 +6,7 @@
 import importlib.util
 import os
 from contextlib import nullcontext
+from pathlib import Path
 from types import ModuleType
 
 from verl.plugin.platform.platform_base import PlatformBase
@@ -64,7 +65,9 @@ class PlatformNeuron(PlatformBase):
 
     def is_platform_available(self, use_smi_check=False):
         package = "torch_neuronx" if process_role() == "trainer" else "libtorch_neuronx_lite"
-        return importlib.util.find_spec(package) is not None and os.path.exists("/dev/neuron0")
+        return importlib.util.find_spec(package) is not None and any(
+            node.is_char_device() for node in Path("/dev").glob("neuron[0-9]*")
+        )
 
     def is_available(self):
         if process_role() == "controller" or os.environ.get("NEURON_RT_VISIBLE_CORES") == "":

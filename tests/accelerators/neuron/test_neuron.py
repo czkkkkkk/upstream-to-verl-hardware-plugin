@@ -81,6 +81,17 @@ def test_rollout_availability_does_not_initialize_training_runtime(monkeypatch, 
     assert platform.is_available() is available
 
 
+def test_nonzero_neuron_device_mount(tmp_path, monkeypatch):
+    from verl_hardware_plugin.accelerators.neuron import platform_neuron as module
+
+    monkeypatch.setattr(module, "Path", lambda _: tmp_path)
+    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: object())
+    platform = PlatformNeuron()
+    assert not platform.is_platform_available()
+    (tmp_path / "neuron8").symlink_to("/dev/null")
+    assert platform.is_platform_available()
+
+
 def test_ray_device_count_uses_the_process_view(monkeypatch):
     module = SimpleNamespace(device_count=lambda: 32)
     monkeypatch.setattr(torch, "neuron", module, raising=False)
