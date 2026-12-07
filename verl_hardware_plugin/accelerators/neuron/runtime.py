@@ -47,6 +47,8 @@ def public_runtime_env():
     for name, directory in environment_paths.items():
         if inherited := os.environ.get(name):
             environment_paths[name] = os.pathsep.join(dict.fromkeys([directory, *inherited.split(os.pathsep)]))
+    if rollout_python := os.environ.get("VERL_NEURON_ROLLOUT_PYTHON"):
+        environment_paths["VERL_NEURON_ROLLOUT_PYTHON"] = rollout_python
     return {
         "py_executable": shlex.quote(executable),
         "env_vars": {

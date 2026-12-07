@@ -78,6 +78,12 @@ def test_public_runtime_starts_python_with_native_library_environment(tmp_path, 
     assert result["environment"]["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
 
 
+def test_public_runtime_passes_rollout_python_to_ray(monkeypatch):
+    monkeypatch.setenv("VERL_NEURON_PYTHON", sys.executable)
+    monkeypatch.setenv("VERL_NEURON_ROLLOUT_PYTHON", "/opt/verl/rollout/bin/python")
+    assert public_runtime_env()["env_vars"]["VERL_NEURON_ROLLOUT_PYTHON"] == "/opt/verl/rollout/bin/python"
+
+
 def test_public_runtime_without_an_explicit_environment(monkeypatch):
     monkeypatch.delenv("VERL_NEURON_PYTHON", raising=False)
     assert public_runtime_env() == {}
